@@ -1,16 +1,37 @@
 "use server";
 
-import { generateObject } from "ai";
-import { google } from "@ai-sdk/google";
-
 import { db } from "@/firebase/admin";
 import { feedbackSchema } from "@/constants";
 import { analyzeSentiment } from "@/lib/sentiment";
 import { retryWithBackoff } from "@/lib/utils";
-import { GoogleGenerativeAI } from "@google/generative-ai";
 
-// lightweight Google GenAI client for text fallback when structured outputs are not enabled
-const genAI = new GoogleGenerativeAI(process.env.GOOGLE_GENERATIVE_AI_API_KEY || "");
+// Grok API client (using Groq console.groq.com)
+const grokApiKey = process.env.GROK_API_KEY || "";
+const grokBaseUrl = "https://api.groq.com/openai/v1";
+
+async function callGrokAPI(prompt: string): Promise<string> {
+  const response = await fetch(`${grokBaseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${grokApiKey}`,
+    },
+    body: JSON.stringify({
+      model: "llama-3.3-70b-versatile",
+      messages: [{ role: "user", content: prompt }],
+      temperature: 0.7,
+      max_tokens: 2000,
+    }),
+  });
+
+  if (!response.ok) {
+    const error = await response.text();
+    throw new Error(`Groq API error: ${response.status} ${error}`);
+  }
+
+  const data = await response.json() as any;
+  return data.choices?.[0]?.message?.content || "";
+}
 
 export async function createFeedback(params: CreateFeedbackParams) {
   const { interviewId, userId, transcript, feedbackId, faceEmotionData } = params as any;
@@ -24,33 +45,35 @@ export async function createFeedback(params: CreateFeedbackParams) {
       .join("");
       
     // Get sentiment analysis for candidate's responses only
-    const candidateResponses = transcript
+    const candidateResponses = (transcript as Array<{ role: string; content: string }>)
       .filter((sentence) => sentence.role === "user")
       .map((sentence) => sentence.content);
 
-    // To avoid hitting rate limits (429) from the Generative AI API,
-    // process sentiment analysis sequentially with a small delay between calls
-    // instead of firing them all in parallel with Promise.all.
-    const sentimentResults: any[] = [];
-    const pauseMs = Number(process.env.SENTIMENT_THROTTLE_MS) || 300; // configurable throttle
-    for (const resp of candidateResponses) {
-      try {
-        // use retryWithBackoff around analyzeSentiment to still benefit from retries
-        // in case of transient errors
-        // eslint-disable-next-line no-await-in-loop
-        const r = await retryWithBackoff(() => analyzeSentiment(resp), 3, 500);
-        sentimentResults.push(r);
-      } catch (e) {
-        console.error("analyzeSentiment failed for a response, pushing neutral fallback:", e);
-        sentimentResults.push({ sentiment: "neutral", score: 0, evidence: [], summary: "Analysis failed" });
-      }
-      // small pause to reduce burst concurrency
-      // eslint-disable-next-line no-await-in-loop
-      await new Promise((res) => setTimeout(res, pauseMs));
+    // To avoid hitting rate limits, process sentiment analysis fully in parallel.
+    // All sentiment requests are sent concurrently for minimal latency.
+    const sentimentStart = Date.now();
+
+    console.log(`Sentiment: processing ${candidateResponses.length} responses in parallel`);
+
+    let sentimentResults: any[] = [];
+    if (candidateResponses.length > 0) {
+      sentimentResults = await Promise.all(
+        candidateResponses.map((resp: string) =>
+          retryWithBackoff(() => analyzeSentiment(resp), 3, 500).catch((e) => {
+            console.error("analyzeSentiment failed, pushing neutral fallback:", e);
+            return { sentiment: "neutral", score: 0, evidence: [], summary: "Analysis failed" };
+          })
+        )
+      );
     }
 
+    const sentimentDuration = Date.now() - sentimentStart;
+    console.log(`Sentiment analysis finished in ${sentimentDuration}ms (${sentimentResults.length} results)`);
+
+
+    const avg = sentimentResults.length ? sentimentResults.reduce((acc, curr) => acc + curr.score, 0) / sentimentResults.length : 0;
     const overallSentiment = {
-      average: sentimentResults.reduce((acc, curr) => acc + curr.score, 0) / sentimentResults.length,
+      average: avg,
       counts: {
         positive: sentimentResults.filter(r => r.sentiment === "positive").length,
         neutral: sentimentResults.filter(r => r.sentiment === "neutral").length,
@@ -59,15 +82,12 @@ export async function createFeedback(params: CreateFeedbackParams) {
     };
 
     let feedbackObject: any;
-    const modelName = process.env.GOOGLE_GENERATIVE_AI_MODEL || "gemma-3-12b-it";
-    const fallbackModelName = process.env.GOOGLE_GENERATIVE_AI_FALLBACK_MODEL || "gemini-1.5-flash-latest";
 
     try {
-      // ---
-      // ATTEMPT 1: Use gemma-3-12b-it with text-generation and JSON parsing
-      // ---
-      console.log(`Attempting text-generation with primary model: ${modelName}`);
-      const model = genAI.getGenerativeModel({ model: modelName });
+      // Use Grok for feedback generation
+      const feedbackStart = Date.now();
+      console.log(`Attempting feedback generation with Grok`);
+      
       const promptText = `You are an AI interviewer analyzing a mock interview. Your task is to evaluate the candidate based on structured categories. Provide your output as a single JSON object exactly matching the schema below (no extra commentary).
 
       Schema:
@@ -92,70 +112,37 @@ export async function createFeedback(params: CreateFeedbackParams) {
       - Average sentiment score: ${overallSentiment.average.toFixed(2)} (-1 to 1 scale)
       - Responses breakdown: ${overallSentiment.counts.positive} positive, ${overallSentiment.counts.neutral} neutral, ${overallSentiment.counts.negative} negative`;
 
-      const genResp = await retryWithBackoff(() => model.generateContent(promptText), 3, 1000);
-      const genResponse = await genResp.response;
-      const raw = await genResponse.text();
+      const genReqStart = Date.now();
+      console.log(`  Sending generation request to Grok...`);
+      const rawText = await retryWithBackoff(() => callGrokAPI(promptText), 3, 1000);
+      const genReqTime = Date.now() - genReqStart;
+      console.log(`  Generation request completed in ${genReqTime}ms`);
 
       // extract JSON from fenced block or first {...}
       let candidate: string | null = null;
-      const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+      const fenced = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
       if (fenced && fenced[1]) candidate = fenced[1];
       else {
-        const objMatch = raw.match(/\{[\s\S]*\}/);
+        const objMatch = rawText.match(/\{[\s\S]*\}/);
         if (objMatch) candidate = objMatch[0];
       }
 
       if (candidate) {
         feedbackObject = JSON.parse(candidate);
-        console.log("Parsed JSON from text-generation model successfully.");
+        console.log("Parsed JSON from Grok successfully.");
       } else {
-        console.error("No JSON candidate found in text-generation response.");
+        console.error("No JSON candidate found in Grok response.");
         throw new Error("No JSON object found in text response"); // Force a failure to the catch block
       }
 
-    } catch (textGenError) {
-      console.error(`Text-generation with ${modelName} failed:`, textGenError);
+    } catch (grokError) {
+      console.error(`Grok feedback generation failed:`, grokError);
 
-      // ---
-      // ATTEMPT 2: Fall back to a model that supports structured outputs
-      // ---
-      try {
-        console.log(`Attempting fallback model with generateObject: ${fallbackModelName}`);
-        const fallbackResp = await retryWithBackoff(
-          async () => {
-            return await generateObject({
-              model: google(fallbackModelName, { structuredOutputs: true }),
-              schema: feedbackSchema,
-              prompt: `
-            You are an AI interviewer analyzing a mock interview. Your task is to evaluate the candidate based on structured categories.
-            Be thorough and detailed in your analysis. Don't be lenient with the candidate.
-            If there are mistakes or areas for improvement, point them out.
-            
-            Interview Transcript:
-            ${formattedTranscript}
-
-            Sentiment Analysis Summary:
-            - Average sentiment score: ${overallSentiment.average.toFixed(2)} (-1 to 1 scale)
-            - Responses breakdown: ${overallSentiment.counts.positive} positive, ${overallSentiment.counts.neutral} neutral, ${overallSentiment.counts.negative} negative`,
-              system: "You are a professional interviewer analyzing a mock interview. Your task is to evaluate the candidate based on structured categories, including their emotional response patterns."
-            });
-          },
-          3,
-          1000
-        );
-        feedbackObject = fallbackResp.object;
-        console.log("Fallback model with generateObject succeeded.");
-      } catch (fallbackError) {
-        console.error("Fallback model generateObject also failed:", fallbackError);
-        // Continue to local deterministic fallback
-      }
-
-      // ---
-      // ATTEMPT 3: Local Deterministic Fallback
-      // ---
+      // Local Deterministic Fallback
       if (!feedbackObject) {
-        console.error("All AI generation failed. Falling back to local evaluator.");
+        console.error("Grok feedback generation failed. Falling back to local evaluator.");
         const avg = overallSentiment.average || 0;
+
         const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
 
         const totalScore = clamp(60 + avg * 20);
@@ -498,10 +485,7 @@ Respond in JSON format:
   "recommendations": ["recommendation 1", "recommendation 2"]
 }`;
 
-    const model = genAI.getGenerativeModel({ model: "gemini-2.0-flash" });
-    const response = await retryWithBackoff(() => model.generateContent(summaryPrompt), 3, 1000);
-    const result = await response.response;
-    const responseText = await result.text();
+    const responseText = await retryWithBackoff(() => callGrokAPI(summaryPrompt), 3, 1000);
 
     // Extract JSON from response
     let summaryData: any = {

@@ -1,3 +1,4 @@
+import React, { useState } from "react";
 import { Controller, Control, FieldValues, Path } from "react-hook-form";
 
 import {
@@ -23,6 +24,9 @@ const FormField = <T extends FieldValues>({
   placeholder,
   type = "text",
 }: FormFieldProps<T>) => {
+  const [showPassword, setShowPassword] = useState(false);
+  const inputType = type === "password" ? (showPassword ? "text" : "password") : type;
+
   return (
     <Controller
       control={control}
@@ -31,12 +35,25 @@ const FormField = <T extends FieldValues>({
         <FormItem>
           <FormLabel className="label">{label}</FormLabel>
           <FormControl>
-            <Input
-              className="input"
-              type={type}
-              placeholder={placeholder}
-              {...field}
-            />
+            <div className="relative">
+              <Input
+                className="input pr-10"
+                type={inputType}
+                placeholder={placeholder}
+                {...field}
+              />
+
+              {type === "password" && (
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-sm text-muted-foreground hover:text-primary-100"
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                >
+                  {showPassword ? "Hide" : "Show"}
+                </button>
+              )}
+            </div>
           </FormControl>
           <FormMessage />
         </FormItem>

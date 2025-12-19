@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 
 import { cn } from "@/lib/utils";
@@ -39,6 +39,8 @@ const Agent = ({
   const [isGeneratingFeedback, setIsGeneratingFeedback] = useState(false);
   const [faceEmotions, setFaceEmotions] = useState<EmotionRecord[]>([]);
   const [isMuted, setIsMuted] = useState(false);
+  // Prevent feedback generation from running multiple times if `messages` keeps updating
+  const feedbackStartedRef = useRef(false);
 
   useEffect(() => {
     const onCallStart = () => {
@@ -131,7 +133,9 @@ const Agent = ({
       }
     };
 
-    if (callStatus === CallStatus.FINISHED) {
+    // Only generate feedback the first time the call transitions to FINISHED.
+    if (callStatus === CallStatus.FINISHED && !feedbackStartedRef.current) {
+      feedbackStartedRef.current = true;
       if (type === "generate") {
         router.push("/");
       } else {
@@ -146,6 +150,11 @@ const Agent = ({
           }
         })();
       }
+    }
+
+    // If call gets reopened or reset, allow feedback generation to run again next finish.
+    if (callStatus !== CallStatus.FINISHED) {
+      feedbackStartedRef.current = false;
     }
   }, [messages, callStatus, feedbackId, interviewId, router, type, userId]);
 

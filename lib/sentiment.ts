@@ -1,10 +1,10 @@
 "use server"
 
-import { GoogleGenerativeAI } from "@google/generative-ai";
 import { retryWithBackoff } from "@/lib/utils";
 
-// Initialize the Google Generative AI client
-const genAI = new GoogleGenerativeAI(process.env.GOOGLE_GENERATIVE_AI_API_KEY || '');
+// Grok API client (using Groq console.groq.com)
+const grokApiKey = process.env.GROK_API_KEY || "";
+const grokBaseUrl = "https://api.groq.com/openai/v1";
 
 export interface SentimentEvidence {
   text: string;
@@ -24,36 +24,51 @@ export interface SentimentAnalysisResult {
   raw?: string; // raw model output for debugging
 }
 
+async function callGrokAPI(prompt: string): Promise<string> {
+  const response = await fetch(`${grokBaseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${grokApiKey}`,
+    },
+    body: JSON.stringify({
+      model: "llama-3.3-70b-versatile",
+      messages: [{ role: "user", content: prompt }],
+      temperature: 0.7,
+      max_tokens: 1000,
+    }),
+  });
+
+  if (!response.ok) {
+    const error = await response.text();
+    throw new Error(`Groq API error: ${response.status} ${error}`);
+  }
+
+  const data = await response.json() as any;
+  return data.choices?.[0]?.message?.content || "";
+}
+
 export async function analyzeSentiment(text: string): Promise<SentimentAnalysisResult> {
   try {
-     const modelName = process.env.GOOGLE_GENERATIVE_AI_MODEL || "gemma-3-12b-it";
-     const model = genAI.getGenerativeModel({ model: modelName });
-    
-    const prompt = `Analyze the sentiment of this text and return a detailed JSON object describing the emotional content.
-      Provide the following fields exactly (no extra commentary):
-      {
-        "sentiment": "positive|negative|neutral",
-        "score": <number between -1 and 1>,
-        "labels": ["emotion_label1", "emotion_label2"],
-        "evidence": [
-          { "text": "quote or excerpt from the input", "impact": "high|medium|low", "reason": "why this is evidence", "confidence": <0..1> }
-        ],
-        "summary": "short (1 sentence) summary",
-        "summary_long": "detailed paragraph (3-5 sentences) explaining tone, strengths, and concerns",
-        "suggestedActions": ["concise actionable suggestion 1", "suggestion 2"]
-      }
+    const prompt = `Analyze the sentiment of this text. Return ONLY a JSON object (no markdown, no extra text):
+{
+  "sentiment": "positive|negative|neutral",
+  "score": <number between -1 and 1>,
+  "labels": ["emotion_label1"],
+  "evidence": [{"text": "quote", "impact": "high|medium|low", "reason": "why", "confidence": 0.9}],
+  "summary": "one sentence summary",
+  "summary_long": "2-3 sentence explanation",
+  "suggestedActions": ["action1"]
+}
 
-      Text to analyze: "${text}"
+Text: "${text}"`;
 
-      Notes: prefer direct quotes from the text in evidence when possible, include confidence (0..1) for each evidence item if you can, and provide both a short and longer summary. Return strictly JSON only.`;
+  const startMs = Date.now();
+  const rawText = await retryWithBackoff(() => callGrokAPI(prompt), 3, 500);
+  const duration = Date.now() - startMs;
+  console.log(`  Sentiment API call took ${duration}ms (Grok)`);
 
-  // Use retry with backoff for transient failures (e.g., 429)
-  const result = await retryWithBackoff(() => model.generateContent(prompt), 3, 500);
-  const response = await result.response;
-  const rawText = await response.text();
-
-    // Extract JSON that might be wrapped in markdown code fences or other text.
-    // Prefer a ```json ... ``` fenced block, otherwise try to find the first {...} JSON object.
+    // Extract JSON
     let jsonCandidate: string | null = null;
     const fencedMatch = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fencedMatch && fencedMatch[1]) {
