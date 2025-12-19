@@ -6,6 +6,10 @@ An interactive AI-powered mock interview platform built with Next.js that helps 
 ![Next.js](https://img.shields.io/badge/Next.js-15.2.2-black?logo=next.js)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5-blue?logo=typescript)
 
+https://github.com/user-attachments/assets/a664a827-c6bf-4df6-8048-8e8d483eb0b2
+
+
+
 ## 🌟 Features
 
 - **AI-Powered Interviews**: Generated interview questions using Google's Generative AI
